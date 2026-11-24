@@ -180,6 +180,25 @@ seg_full and LA_seed (it used to re-extract ~700 seeds every night, ~5 min).
   (this PC idles at ~3 GB available but segments fine via the 26 GB pagefile), burning two
   nights with 0 segmentations: never hard-gate on free RAM here; let try/except handle it.
   Always check the night log for "segmenting (" / "LA mask written" counts, not just rc=0.
+- HANG PROTECTION (2026-11-24). Weekend 11-20..24 lost ~36 h: from Sat 09:00 cases failed with
+  "Background workers died" (109 failures), and after Sun 19:45 nothing finished until the
+  nightly backstop killed the run Tue 07:30 (log tail = torch shm.dll / OpenBLAS "bad
+  allocation"). Windows "low virtual memory" events (2004) named `logioptionsplus_agent.exe`
+  (Logitech Options+) at 8 -> 14 GB virtual, alive since the 11-10 boot; most likely root
+  cause (not proven). A fresh agent started 11-24 08:05 at 0.5 GB; it will leak again over
+  days (restart it, or uninstall Options+). Two nets now:
+  (1) 02 runs EACH CASE IN ITS OWN SUBPROCESS (`02_segment.py --one <nii> <out>`) with a
+  45 min limit (`CASE_TIMEOUT_MIN`, env `LA_CASE_TIMEOUT_MIN`; normal case ~6.5 min); on
+  timeout the whole process tree is `taskkill /F /T`-ed and the case is logged in
+  seg_failures.csv ("killed after 45 min"). Fresh process per case = no memory creep; the
+  parent never imports torch. The child writes its exception text to `<seg_out>.err` for
+  the parent. After 3 failures IN A ROW 02 pauses 10 min (STORM_N / STORM_SLEEP_S) so a bad
+  hour does not burn every case's MAX_FAILS budget.
+  (2) `nightly.py` `supervise()`: if no file in nifti/seg_full/seg_la/meshes or
+  selection_log.csv changes for 120 min (STALL_MIN), run_all is killed (tree) and restarted,
+  max 3 times a night (MAX_RESTARTS); night log shows "##### STALL" / "restarting run_all".
+  No restart after the stop time (the +30 min backstop still applies).
+  After a weekend check the night log for those markers and seg_failures.csv.
 - `nightly.py`: only starts when stop_time() allows it (a start in Tue-Fri daytime does
   nothing), sets env `LA_STOP_AT` (epoch of the next busy-day 07:00), runs `run_all.py` at
   BELOW_NORMAL priority (children inherit), logs to `derivatives/logs/nightly_<date>.log`,
@@ -450,6 +469,11 @@ prediction (anterior/posterior scar y/n); EAM<->outcome (Cox on recurrence).
   their second zip). Segmentation: seg_full 939, LA masks
   + meshes still 678 (02b/03 wait for all of 02). Coverage chart: Artifact "CT Case
   Coverage" (claude.ai/artifact/SuafVS9nnF8qJLkJTZKP7K).
+- STATE 2026-11-24: seg_full 939 -> 1633 (11-17) -> 2249 of 2748 NIfTI (499 left, ~5 nights).
+  Nights 11-10..11-19 ran clean (~70-100 cases/night, 0 failures); the 11-20..24 weekend run
+  stalled (see HANG PROTECTION above). 109 cases have ONE logged failure each (memory
+  starvation, not bad data) and are retried automatically. LA masks 680 / meshes 678 still
+  wait for 02 to finish. F: stable since the 11-10 reboot (only 2 benign disk 153 retries).
 - NEXT MAJOR STEP after this run lands: evaluate DIVAID (open source, KIT-IBT) for PV
   clipping + EHRA/EACVI 15-segment regional parcellation -- likely replaces the planned
   vmtk PV centerline cuts AND provides the canonical regional frame for EAM/outcome.
