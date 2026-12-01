@@ -27,16 +27,19 @@ import os
 os.environ["nnUNet_n_proc_DA"] = "0"
 os.environ["TORCH_COMPILE_DISABLE"] = "1"
 
+import gc
 import time
 from pathlib import Path
 import SimpleITK as sitk
 import numpy as np
 from _deadline import time_up
+from _faillog import log_fail
 
 # === Paths ===
 NIFTI_DIR = Path("derivatives/nifti")
 SEG_DIR   = Path("derivatives/seg_full")
 LA_DIR    = Path("derivatives/seg_la")
+FAIL_LOG  = Path("derivatives/logs/rg_failures.csv")
 
 # === Label indices in heartchambers_highres ===
 LA_LABEL    = 2   # heart_atrium_left
@@ -405,12 +408,14 @@ def grow_one(case):
         with T("largest CC #final"):
             pruned = largest_component(pruned)
 
-    # 8) Save
+    # 8) Save (temp name + atomic rename: a killed write is never mistaken for done)
     with T("write output"):
         LA_DIR.mkdir(parents=True, exist_ok=True)
         n_final = int(sitk.GetArrayFromImage(pruned).sum())
         vol_ml  = n_final * np.prod(pruned.GetSpacing()) / 1000.0
-        sitk.WriteImage(pruned, str(LA_DIR / f"{case}_LA.nii.gz"))
+        part = LA_DIR / f"{case}_LA.part.nii.gz"      # does not match 03's *_LA.nii.gz
+        sitk.WriteImage(pruned, str(part))
+        os.replace(part, LA_DIR / f"{case}_LA.nii.gz")
     print(f"  final: {n_final} voxels = {vol_ml:.1f} mL")
     print(f"[{case}] saved")
     return {"case": case, "voxels": n_final, "vol_ml": vol_ml,
@@ -419,15 +424,30 @@ def grow_one(case):
 # === Entry point ===
 if __name__ == "__main__":
     import sys
-    cases_filter = set(sys.argv[1:])   # optional: pass case stems to process only those
+    cases_filter = set(sys.argv[1:])   # optional: pass case stems to (re)process only those
     t_total = time.perf_counter()
+    n_skip = n_fail = 0
     for nii in sorted(NIFTI_DIR.glob(GLOB)):
         case = nii.name.replace(".nii.gz", "")
         if cases_filter and case not in cases_filter:
+            continue
+        # Idempotent: keep existing masks. Passing case names forces a redo; after a
+        # tuning change move/delete the old *_LA.nii.gz (and their meshes) first.
+        if not cases_filter and (LA_DIR / f"{case}_LA.nii.gz").exists():
+            n_skip += 1
             continue
         if time_up():                      # nightly window over: stop between cases
             print("[stop] time window over")
             break
         print(f"\n[{case}] region-growing...")
-        grow_one(case)
-    print(f"\n[total] {time.perf_counter() - t_total:.1f}s")
+        try:
+            grow_one(case)
+        except Exception as e:             # e.g. MemoryError: log, carry on, retry next run
+            n_fail += 1
+            print(f"[{case}] FAILED: {type(e).__name__}: {e}")
+            log_fail(FAIL_LOG, case, f"{type(e).__name__}: {e}")
+            (LA_DIR / f"{case}_LA.part.nii.gz").unlink(missing_ok=True)
+            gc.collect()
+            time.sleep(30)
+    print(f"\n[total] {time.perf_counter() - t_total:.1f}s | skipped (mask exists): {n_skip}"
+          f" | failed: {n_fail}")

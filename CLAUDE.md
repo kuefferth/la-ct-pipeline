@@ -58,7 +58,7 @@ Claude Code auto-loads `CLAUDE.md` from there. Rename if you prefer.
 ```
 data/ct/<case>.zip                            DICOMs (gitignored; also accepts one
 data/ct/<batch dir>/<case>.zip                 level of batch subfolders, e.g. "1000 to 1498")
-D:/la-ct-raw/<batch dir>/<case>.zip           overflow raw CT (second T7 drive), filled by
+D:/la-ct-raw/<batch dir>/<case>.zip           overflow raw CT (D: = Samsung T9), filled by
                                                01d_move_raw_ct.py; 01 searches both roots
   -> 01_dicom_to_nifti.py                      series selection + per-patient dedup
 derivatives/nifti/<case>__{pcct,legacy}.nii.gz  one per patient (pcct preferred)
@@ -100,11 +100,21 @@ plus probes `00d_why_skipped`, `00e_oldscanner_probe`, `00f_phase_probe`,
   "Bv40f", so naive matching silently skips every series. `01` now has a
   `kernel_str()` helper that returns the first element in both cases. All ~3k
   production cases will have the multi-valued form, so this fix is load-bearing.
+- NO-MATCH CACHE (2026-12-01): zips without a matching series get no NIfTI, so 01
+  re-extracted them every night (132 zips / 186 GB, hours). They are now listed in
+  `derivatives/logs/no_match_cache.csv`, keyed on zip name + size + mtime + a hash of the
+  selection code (pickers, tag helpers, `group_series`, FOV_MAX): a re-exported zip or any
+  rule change is retried automatically; delete the file to retry all. Errors, zips with
+  unreadable files or no series, and case folders are never cached. Seeded 12-01 from the
+  11-30 night log; a manual 01 run then took 13 s with nothing to extract. ALL 112
+  patients that have a zip but no NIfTI are in this list: not yet investigated, some look
+  recoverable (e.g. 1018 has a Bv40f 0.4 mm series at FOV 270 > FOV_MAX 250; 988 has
+  Bv40u / Bv56u UHR kernels at FOV 182).
 
 ### CT disk relief (2026-10): overflow drive for raw CT (01d), optional 4D prune (01c)
 
 PRIMARY approach = move raw zips, delete nothing. 01 now searches several raw roots
-(`DATA_ROOTS` in 01: `data/ct`, then `D:/la-ct-raw` on the second T7 drive; override
+(`DATA_ROOTS` in 01: `data/ct`, then `D:/la-ct-raw` on the T9 drive; override
 with env `LA_CT_ROOTS`, os.pathsep separated; a missing root only warns). A case name in
 two roots is listed once (primary wins). `src/01d_move_raw_ct.py` moves zips of cases that
 already have a NIfTI to the overflow root: copy to .part, size + full zip CRC check, atomic
@@ -114,6 +124,14 @@ rename, then delete the source; resumable, keeps batch subfolders, logs to
 unconverted. Steps 02/02b/03 read only the NIfTI, so the zips are needed only to re-run 01.
 D: must be encrypted like F: (BitLocker); its status could not be checked from the tool
 (user confirmed D: is encrypted, 2026-10).
+
+WINDOWS "SAME DISK IDENTIFIERS" WARNING (System event disk/158, checked 2026-12-01): the
+USB SSDs (T7 Shield = F:, T9 = D:, and a Crucial X9 Pro attached at the 11-25 boot) all
+report the same hardware StorageId 5000000000000001 (drive/bridge firmware). Serials,
+DiskIds and partition-table IDs differ; the warning was logged at the 11-10 and 11-25
+boots. Nothing to fix on the drives: `diskpart uniqueid disk` changes the partition-table
+ID, which is not what collides, so do NOT run it. Practical rule: never pick a disk by
+UniqueId; check serial number / drive letter before any disk operation.
 
 ROUTINE (manual, not part of run_all): new CT drops go into `data/ct/<batch>/` on F: as
 before. After 01 has converted them, run
@@ -233,9 +251,14 @@ seg_full and LA_seed (it used to re-extract ~700 seeds every night, ~5 min).
      jumps. RV + PA were ADDED IN v6 to stop PA/RV leaks (the big bug from the
      ~40-case batch: leaks into PA/RV in many cases).
 5. Largest connected component.
-6. GEODESIC distance cap: drop voxels > 55 mm IN-MASK path distance from the LA
+6. GEODESIC distance cap: drop voxels beyond a cap on IN-MASK path distance from the LA
    seed centroid (FastMarching, speed=1 in mask / 0 outside; centroid snapped to
-   nearest seed voxel). Follows the PV tubes instead of slicing a sphere, and
+   nearest seed voxel). The cap is NOT fixed: it is SCALED to atrium size
+   (ADAPTIVE_CAP=True since 2026-06-10, intended, confirmed by the user 2026-12-01):
+   cap = body P90 geodesic extent + PV collar (18 mm at a 32 mm body, +0.5 mm per mm
+   beyond), clamped to [26, 70] mm. MAX_GEODESIC_MM=55 is only the fallback /
+   ADAPTIVE_CAP=False value. Cases whose grown mask reaches <5% of the TotalSeg LA body
+   are rejected (empty mask). Follows the PV tubes instead of slicing a sphere, and
    drops components not connected to the seed. (v5/v6 used Euclidean distance.)
    THIS STEP DOES THE BODY/PV SHAPING -- confirmed in tuning, morphology barely
    moves the result (<2% volume across all opening/closing settings).
@@ -249,9 +272,19 @@ seg_full and LA_seed (it used to re-extract ~700 seeds every night, ~5 min).
    carina and the LPV/LA ridge (the fusion seen on the batch); skipping it fixes
    that. Save.
 
-Tunables at top of file: ERODE_MM=5, MAX_GEODESIC_MM=55, OPEN_MODE="recon_limited",
+Tunables at top of file: ERODE_MM=5, ADAPTIVE_CAP=True (PV_KEEP_MM=18, PV_KEEP_SLOPE=0.5,
+BODY_REF_MM=32, CAP_MIN/MAX 26/70), OPEN_MODE="recon_limited",
 OPEN_RADIUS_MM=2.0, RECON_MM=2.0, CLOSE_MM=0. New OPEN_MODE options: "plain",
 "recon_full", "recon_limited", "none".
+
+RERUN BEHAVIOUR (fixed 2026-12-01): 02b SKIPS cases that already have `<case>_LA.nii.gz`
+(before, it silently redid every case each run, so weeknights never reached the end and
+03 never started). Passing case names forces a redo. After a tuning change move/delete the
+old masks AND meshes (neither step notices that parameters changed). 02b and 03 write via
+`*.part.*` + atomic rename, and catch per-case errors (`_faillog.py` ->
+`derivatives/logs/rg_failures.csv` / `mesh_failures.csv`; failed cases retry next run).
+Cause of the fix: one ArrayMemoryError (Chrome holding 14.9 GB, 11-29 22:13) killed 02b
+and the rest of that weekend run.
 
 ### Meshing (03)
 
@@ -427,7 +460,8 @@ prediction (anterior/posterior scar y/n); EAM<->outcome (Cox on recurrence).
 ## Status & open issues / roadmap
 
 - TUNING DONE (2026-06). Steps 01-03 working and tuned; 39-patient cohort validated.
-  Final config: 01 per-patient dedup; 02b threshold p2-130 / geodesic 55 / forbidden
+  Final config: 01 per-patient dedup; 02b threshold p2-130 / geodesic cap (55 then; scaled
+  to LA size since 06-10, see 02b section) / forbidden
   RV+PA+aorta +1.5 / recon_limited r2 recon2 / CLOSE=0; 03 mesh pad 4 / g0.7 / t60 /
   decimated-only. Resolved across the iterations: PA/RV leaks (v6 forbidden), open
   meshes (4-voxel pad), carina fusion (CLOSE=0), short distal PVs (threshold -50->130),
@@ -474,6 +508,21 @@ prediction (anterior/posterior scar y/n); EAM<->outcome (Cox on recurrence).
   stalled (see HANG PROTECTION above). 109 cases have ONE logged failure each (memory
   starvation, not bad data) and are retried automatically. LA masks 680 / meshes 678 still
   wait for 02 to finish. F: stable since the 11-10 reboot (only 2 benign disk 153 retries).
+- STATE 2026-12-01: 02 DONE (seg_full 2748/2748). LA masks 2433 (315 missing, 02b skip fix
+  in place), meshes 678 (the 65 June ones re-made 12-01, geometry unchanged; old copies in
+  derivatives/_scrap/meshes_june2026_backup). Expected: masks done the night of 12-01,
+  meshes about a night later. 33 of the NIfTIs are public ImageCAS cases (imagecas_*), not
+  Bern patients. QC to eyeball: empty masks 365/1937/1659, tiny 1323 (2.1 mL) / 1726
+  (8.4 mL), 14 masks > 300 mL, imagecas_607/613 mesh much smaller than mask (607: -14%).
+  01 no longer re-opens the no_match zips every night (see NO-MATCH CACHE).
+- OPEN DECISION, same-patient legacy "duplicates": 50 patients have 2-4 legacy NIfTIs (62
+  extra files). 01's dedup only removes legacy when a pcct exists. Probe 12-01: each zip has
+  its own StudyInstanceUID, no shared series; in-world image correlation is mostly low
+  (median 0.31, 2/75 pairs > 0.8), so most look like SEPARATE scan sessions (inference;
+  anonymized AcquisitionDateTime is a constant, no dates available), and chosen cardiac
+  phase differs in 46/50 (legacy picks range 2-100% RR; LA volume differs a lot). Nothing
+  removed yet. If one-per-patient is chosen, 01 also needs an exclusion list, else it
+  reconverts removed cases the next night.
 - NEXT MAJOR STEP after this run lands: evaluate DIVAID (open source, KIT-IBT) for PV
   clipping + EHRA/EACVI 15-segment regional parcellation -- likely replaces the planned
   vmtk PV centerline cuts AND provides the canonical regional frame for EAM/outcome.

@@ -11,6 +11,11 @@ Output NIfTI is suffixed with the profile that matched: <case>__pcct.nii.gz or
 <case>__legacy.nii.gz, so the cohort is visible downstream. A selection_log.csv
 (UTF-8 BOM) records what was chosen per case.
 
+No-match cache: zips without any matching series are remembered in
+derivatives/logs/no_match_cache.csv and not re-extracted on later runs. A changed
+zip (size / mtime) or a changed selection rule is retried automatically; delete
+the file to retry everything.
+
 Per-patient dedup: some patients ship two studies (two zips, different do-numbers)
 -- a high-res 0.4mm pcct recon AND a low-res 0.75mm legacy recon of the same CT.
 We want ONE series per patient, so when both exist we keep the pcct (high-res) and
@@ -21,6 +26,8 @@ NIfTI exists -- naturally see one-per-patient with no per-stage dedup needed.
 import os
 import re
 import csv
+import hashlib
+import inspect
 import zipfile
 import tempfile
 import shutil
@@ -44,6 +51,7 @@ DATA_ROOTS = ([Path(p) for p in os.environ["LA_CT_ROOTS"].split(os.pathsep) if p
 DATA_ROOT = DATA_ROOTS[0]
 OUT_ROOT  = Path("derivatives/nifti")
 LOG_PATH  = Path("derivatives/selection_log.csv")
+NOMATCH_PATH = Path("derivatives/logs/no_match_cache.csv")
 
 FOV_MAX = 250    # mm; cardiac recons are well under, thorax ~330-386
 
@@ -103,14 +111,16 @@ def case_source(entry: Path):
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
-def group_series(case_dir: Path):
-    """Group all files under case_dir by SeriesInstanceUID."""
+def group_series(case_dir: Path, read_errors=None):
+    """Group all files under case_dir by SeriesInstanceUID. Unreadable files are
+    skipped; their errors are appended to read_errors if a list is passed."""
     series = defaultdict(list)
     for f in case_dir.rglob("*"):
         if not f.is_file(): continue
         try:
             ds = pydicom.dcmread(str(f), stop_before_pixels=True, force=True)
-        except Exception:
+        except Exception as e:
+            if read_errors is not None: read_errors.append(type(e).__name__)
             continue
         uid = getattr(ds, "SeriesInstanceUID", None)
         if uid: series[uid].append((f, ds))
@@ -184,6 +194,57 @@ def patient_id(case_name: str) -> str:
     """Patient ID = token before the first '_0___' study separator. Falls back to
     the whole name (e.g. the un-suffixed sample cases 4733-4738)."""
     return case_name.split("_0___")[0]
+
+# === No-match cache ===
+# A zip without a matching series never gets a NIfTI, so each run extracted it again
+# (2026-12: 132 zips / 186 GB every night). A broken cache only costs time: none of
+# these functions may stop the run.
+def rules_key():
+    """Hash of the code that decides a match: editing it invalidates the cache."""
+    try:
+        src = "".join(inspect.getsource(f) for f in
+                      (kernel_str, scan_opts_str, parse_tp, has_gate, image_type_str,
+                       fnum, group_series, pick_pcct, pick_legacy))
+        src += f"{FOV_MAX} {[name for name, _ in PROFILES]}"
+        return hashlib.md5(src.encode("utf-8")).hexdigest()[:10]
+    except Exception as e:
+        print(f"[warn] no-match cache disabled: {e}")
+        return None
+
+def zip_key(entry: Path, rules):
+    """Cache key of a zip: name (not path, 01d moves zips) + size + mtime + rules.
+    None (= never cached) for case folders or if the file cannot be stat'ed."""
+    try:
+        if not rules or entry.suffix.lower() != ".zip":
+            return None
+        st = entry.stat()
+        return (entry.name, str(st.st_size), str(int(st.st_mtime)), rules)
+    except OSError:
+        return None
+
+def load_nomatch():
+    try:
+        with open(NOMATCH_PATH, newline="", encoding="utf-8-sig") as f:
+            return {(r["file"], r["size"], r["mtime"], r["rules"])
+                    for r in csv.DictReader(f, delimiter=";")}
+    except FileNotFoundError:
+        return set()
+    except Exception as e:
+        print(f"[warn] no-match cache unreadable, ignored: {e}")
+        return set()
+
+def add_nomatch(key):
+    try:
+        NOMATCH_PATH.parent.mkdir(parents=True, exist_ok=True)
+        new = not NOMATCH_PATH.exists() or NOMATCH_PATH.stat().st_size == 0
+        with open(NOMATCH_PATH, "a", newline="",
+                  encoding="utf-8-sig" if new else "utf-8") as f:
+            w = csv.writer(f, delimiter=";")
+            if new:
+                w.writerow(["file", "size", "mtime", "rules"])
+            w.writerow(key)
+    except Exception as e:
+        print(f"[warn] could not write no-match cache: {e}")
 
 # === Conversion ===
 def convert(items, out_path: Path):
@@ -264,6 +325,10 @@ if __name__ == "__main__":
         log.writerow(["case", "profile", "series", "acq", "tp_pct", "fov_mm",
                       "n_files", "status", "out_file"])
 
+    rules = rules_key()
+    no_match = load_nomatch()
+    n_cached = 0
+
     for case_name, entry in entries:
         if time_up():                      # nightly window over: stop between cases
             print("[stop] time window over, stopping before", case_name)
@@ -272,6 +337,10 @@ if __name__ == "__main__":
         # extraction so reruns cost no IO (and work the same once the source zip was
         # slimmed or deleted: a missing zip is simply not an entry).
         if nifti_exists(case_name):
+            continue
+        key = zip_key(entry, rules)        # taken before reading the zip
+        if key in no_match:
+            n_cached += 1
             continue
         print(f"\n[{case_name}]")
 
@@ -291,7 +360,8 @@ if __name__ == "__main__":
         # skipped rather than killing a multi-hour batch run.
         try:
             with case_source(entry) as case_dir:
-                series = group_series(case_dir)
+                read_errors = []
+                series = group_series(case_dir, read_errors)
 
                 chosen = None
                 prof_name = None
@@ -305,6 +375,9 @@ if __name__ == "__main__":
                     print(f"  [skip] no matching series (any profile)")
                     log.writerow([case_name, "", "", "", "", "", "",
                                   "no_match", ""])
+                    # remember only a clean verdict; a flaky read must be retried
+                    if key and series and not read_errors:
+                        add_nomatch(key)
                     continue
 
                 n = len(chosen["items"])
@@ -322,6 +395,8 @@ if __name__ == "__main__":
                           f"{type(e).__name__}: {e}"])
         finally:
             log_f.flush()
+
+    print(f"\n[cache] skipped {n_cached} known no-match zips")
 
     # === Per-patient dedup: keep one series per patient (prefer pcct over legacy).
     # Self-healing and idempotent -- scans whatever NIfTI exists, groups by patient,

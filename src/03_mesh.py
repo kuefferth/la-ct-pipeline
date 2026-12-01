@@ -11,15 +11,19 @@ Per case:
 Decimated is the ONLY output: it is visually indistinguishable from full-res here
 and the full-res files were large. So <case>_LA.{vtk,stl} IS the decimated mesh.
 """
+import gc
+import os
 import time
 from pathlib import Path
 import SimpleITK as sitk
 import numpy as np
 import pyvista as pv
 from _deadline import time_up
+from _faillog import log_fail
 
 LA_DIR   = Path("derivatives/seg_la")
 MESH_DIR = Path("derivatives/meshes")
+FAIL_LOG = Path("derivatives/logs/mesh_failures.csv")
 
 # === Tunables ===
 PAD_VOXELS        = 4       # background border added on every side; closes border-touching caps
@@ -117,8 +121,11 @@ def mask_to_mesh(mask_path: Path, case: str):
     # single output. Full-res is no longer written; <case>_LA.{vtk,stl} IS decimated.
     with T("decimate + save"):
         dec = surf.decimate(DECIMATE_FRAC)
-        dec.save(str(MESH_DIR / f"{case}_LA.vtk"))
-        dec.save(str(MESH_DIR / f"{case}_LA.stl"))
+        # temp names + atomic rename: a killed write is never mistaken for a finished mesh
+        for ext in ("vtk", "stl"):
+            dec.save(str(MESH_DIR / f"{case}_LA.part.{ext}"))
+        for ext in ("vtk", "stl"):
+            os.replace(MESH_DIR / f"{case}_LA.part.{ext}", MESH_DIR / f"{case}_LA.{ext}")
 
     # Report (volume from the decimated mesh that ships)
     vol_ml = dec.volume / 1000.0   # pyvista returns mm^3; convert to mL
@@ -129,6 +136,7 @@ if __name__ == "__main__":
     cases_filter = set(sys.argv[1:])   # optional: pass case stems to re-mesh only those
     MESH_DIR.mkdir(parents=True, exist_ok=True)
     t_total = time.perf_counter()
+    n_skip = n_fail = 0
     for mask_path in sorted(LA_DIR.glob(GLOB)):
         if mask_path.name.endswith("_LA_seed.nii.gz"):
             continue
@@ -141,8 +149,18 @@ if __name__ == "__main__":
         out_vtk = MESH_DIR / f"{case}_LA.vtk"
         out_stl = MESH_DIR / f"{case}_LA.stl"
         if SKIP_EXISTING and not cases_filter and out_vtk.exists() and out_stl.exists():
-            print(f"[{case}] mesh exists, skip")
+            n_skip += 1
             continue
         print(f"\n[{case}] meshing...")
-        mask_to_mesh(mask_path, case)
-    print(f"\n[total] {time.perf_counter() - t_total:.1f}s")
+        try:
+            mask_to_mesh(mask_path, case)
+        except Exception as e:             # one bad case must not stop the batch
+            n_fail += 1
+            print(f"[{case}] FAILED: {type(e).__name__}: {e}")
+            log_fail(FAIL_LOG, case, f"{type(e).__name__}: {e}")
+            for ext in ("vtk", "stl"):
+                (MESH_DIR / f"{case}_LA.part.{ext}").unlink(missing_ok=True)
+            gc.collect()
+            time.sleep(30)
+    print(f"\n[total] {time.perf_counter() - t_total:.1f}s | skipped (mesh exists): {n_skip}"
+          f" | failed: {n_fail}")
