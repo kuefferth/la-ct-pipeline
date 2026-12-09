@@ -17,7 +17,7 @@ Pipeline:
   2. Adaptive threshold from CT intensities inside seed (percentile-based)
   3. Region grow from seed under that threshold window
   4. Subtract forbidden neighbours (LV, RA raw; aorta, RV, PA dilated)
-  5. Keep largest connected component
+  5. Keep the connected component overlapping the TotalSeg LA most (la_component)
   6. Geodesic distance cap from seed centroid (cuts distal PVs along the tube)
   6b. Plain opening: delete thin branches, keep thick trunk + ostia
   7. Closing to fill small dents/holes
@@ -233,6 +233,22 @@ def largest_component(mask):
     rel = sitk.RelabelComponent(cc, sortByObjectSize=True)
     return sitk.BinaryThreshold(rel, 1, 1, 1, 0)
 
+def la_component(mask, la_ref):
+    """Keep the connected component with the most TotalSeg-LA voxels (largest one if
+    none overlaps). Same as largest_component whenever the LA piece is the biggest.
+    WHY (2026-12): after forbidden-subtraction the grow can split into an LA piece
+    and a bigger non-LA piece (843, imagecas_621: spine/bone, 0 LA voxels); largest-CC
+    kept the wrong one and the reach test then emptied the mask."""
+    cc  = sitk.RelabelComponent(sitk.ConnectedComponent(mask), sortByObjectSize=True)
+    a   = sitk.GetArrayViewFromImage(cc)
+    ref = sitk.GetArrayViewFromImage(la_ref) > 0
+    hits = np.bincount(a[ref].ravel(), minlength=int(a.max()) + 1)
+    hits[0] = 0
+    k = int(hits.argmax()) if hits.max() > 0 else 1
+    if k != 1:
+        print(f"    [cc] kept component #{k} ({hits[k]} LA voxels); largest #1 has {hits[1]}")
+    return sitk.BinaryThreshold(cc, k, k, 1, 0)
+
 # === Forbidden mask builder ===
 def build_forbidden(seg):
     """Union of forbidden-neighbour labels, each dilated per FORBIDDEN dict."""
@@ -381,7 +397,7 @@ def grow_one(case):
     with T("subtract forbidden"):
         grown = sitk.And(grown, sitk.Not(forbidden))
     with T("largest CC #1"):
-        grown = largest_component(grown)
+        grown = la_component(grown, la_full)
     print(f"  after forbidden-block + largest CC: "
           f"{int(sitk.GetArrayFromImage(grown).sum())} voxels")
 
@@ -396,7 +412,7 @@ def grow_one(case):
     with T(f"opening (mode={OPEN_MODE}, r={OPEN_RADIUS_MM}mm, recon={RECON_MM}mm)"):
         pruned = open_branchcut(pruned)
     with T("largest CC after opening"):
-        pruned = largest_component(pruned)
+        pruned = la_component(pruned, la_full)
     print(f"  after opening (cut <~{2*OPEN_RADIUS_MM:.0f}mm diameter): "
           f"{int(sitk.GetArrayFromImage(pruned).sum())} voxels")
 
@@ -406,7 +422,7 @@ def grow_one(case):
         with T("closing"):
             pruned = close_mm(pruned, CLOSE_MM)
         with T("largest CC #final"):
-            pruned = largest_component(pruned)
+            pruned = la_component(pruned, la_full)
 
     # 8) Save (temp name + atomic rename: a killed write is never mistaken for done)
     with T("write output"):

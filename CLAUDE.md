@@ -48,8 +48,10 @@ Claude Code auto-loads `CLAUDE.md` from there. Rename if you prefer.
   (SeriesDescription empty).
 - Initial 5 sample cases: 4733, 4734, 4735, 4736, 4738.
 - Production anonymization chain validated on case 1111 (see kernel fix below).
-- Two cardiac acquisitions per case: AcqNum 501 (diastolic 70%+ RR, arterial,
-  CHOSEN) and AcqNum 601 (systolic 30-60% RR, venous twin ~10-30s later).
+- Two cardiac acquisitions per case: AcqNum 501 (arterial, CHOSEN) and AcqNum 601 (venous
+  twin ~10-30s later). The "501 = diastolic 70%+ RR, 601 = systolic" shorthand is NOT
+  reliable: the RR phase is whatever the scanner triggered (see CARDIAC PHASE below).
+  Some studies number the acquisitions 601/701/801/901 instead (extra scan first).
 
 ---
 
@@ -84,16 +86,32 @@ plus probes `00d_why_skipped`, `00e_oldscanner_probe`, `00f_phase_probe`,
 - ConvolutionKernel == "Bv40f" (vascular soft kernel)
 - SliceThickness == 0.4 mm
 - ReconstructionDiameter < 250 mm (cardiac FOV; thorax recons ~368)
-- AcquisitionNumber == 501 (diastolic arterial)
-- Multiple matches -> lowest SeriesNumber + warn.
-- PER-PATIENT DEDUP: some patients ship two studies (two zips, different do-numbers)
-  -- a 0.4mm pcct recon AND a 0.75mm legacy recon. Rule: ONE series/patient, prefer
-  pcct (high-res). Implemented in 01: patient_id = token before first `_0___`;
-  PROFILE_PRIORITY pcct<legacy; post-loop removes the superseded legacy nifti; a
-  pcct-sibling skip avoids re-extracting on reruns. Dedup is at the nifti stage, so
-  02/02b/03 (which iterate over existing nifti) see one-per-patient automatically.
-  NOTE: this does NOT catch cross-ID DATA duplicates (same scan under two IDs, e.g.
+- AcquisitionNumber == 501 (arterial). pcct FALLBACKS (added 2026-12-09, only when the
+  stage before found nothing, so earlier picks are unchanged): 501 at FOV <= 280
+  (`FOV_MAX_FALLBACK`), then lowest AcqNum >= 501 at FOV <= 250, then <= 280. AcqNum < 501
+  is never taken (301 = native). Same-acquisition ties: drop partial recons (< 60% of the
+  largest file count; 1726 had a 127-slice one), then lowest SeriesNumber + warn.
+  Legacy rule unchanged (I30f, 0.75 mm, FOV <= 250, lowest AcqNum, tie highest TP%RR);
+  NOT yet extended to I26f / 0.6 mm / Philips (see NO-MATCH CACHE).
+- PER-PATIENT DEDUP IS OFF (2026-12-09, `DEDUP_DELETE = False`). Earlier rule: ONE
+  series/patient, prefer pcct, delete the legacy NIfTI. But pcct (NAEOTOM Alpha) and legacy
+  (SOMATOM Definition Flash) are different scanners, so a pcct + legacy pair of one patient
+  is two exams, probably index procedure (legacy) and redo (pcct), not two recons of one
+  CT. Now only logged (`dup_kept`). DECIDED 2026-12-09 (user): convert the legacy zips of
+  patients that have a pcct too (`SKIP_IF_PCCT_SIBLING = False`; 287 zips / 209 patients that
+  were skipped as "superseded by pcct sibling"). Dry run that day: 420 zips / 631 GB for
+  01 (287 legacy + 132 retried no-match + 1726), then ~380 more cases through 02/02b/03
+  (~41 h of segmentation, i.e. about 2 nights + a weekend).
+  NOTE: patient-ID logic does NOT catch cross-ID DATA duplicates (same scan under two IDs, e.g.
   114==1111, 1348==4736 were byte-identical) -- only content-hashing finds those.
+- CARDIAC PHASE (RR %): 01 parses `TPxxPC####` from ScanOptions (`parse_tp`: xx = phase in
+  %R-R, proven via GATE_15_OF_21 -> TP70; #### = mean RR interval in ms, matches
+  60000/OSCRATEAVG bpm in 4 headers checked). It is NOT a selection criterion except the
+  legacy tie-break, and it is only LOGGED (`tp_pct` in derivatives/selection_log.csv, rows
+  since the log became append-only: 2068 of 2748 NIfTIs; the first 680 cases have no row).
+  It does not reach any downstream table or mesh. Logged picks: pcct median 75% RR (29%
+  below 60%, 5th percentile 9%), legacy median 30% RR (71% below 60%): so the training
+  meshes mix systolic and diastolic LAs; LA volume varies with phase.
 - IMPORTANT kernel fix (from case 1111 / production anonymization): the
   anonymizer exports ConvolutionKernel as a MULTI-VALUED element
   (`['Bv40f','3']`), not a plain string. `str(...)` of that never equals
@@ -107,9 +125,18 @@ plus probes `00d_why_skipped`, `00e_oldscanner_probe`, `00f_phase_probe`,
   rule change is retried automatically; delete the file to retry all. Errors, zips with
   unreadable files or no series, and case folders are never cached. Seeded 12-01 from the
   11-30 night log; a manual 01 run then took 13 s with nothing to extract. ALL 112
-  patients that have a zip but no NIfTI are in this list: not yet investigated, some look
-  recoverable (e.g. 1018 has a Bv40f 0.4 mm series at FOV 270 > FOV_MAX 250; 988 has
-  Bv40u / Bv56u UHR kernels at FOV 182).
+  patients that have a zip but no NIfTI are in this list. PROBED 2026-12-08 (series headers
+  + one mid slice per series, read straight from the zip; script in the session scratchpad):
+  80 have a pcct Bv40f 0.4 mm cardiac series with contrast but AcqNum 601/701/801/901
+  instead of 501 (numbering shifted; phase varies, some systolic); 6 have the 501 series at
+  FOV 250-277 (> FOV_MAX); 5 are legacy Flash with kernel I26f (or I30f 0.6 mm); 8 are
+  Philips Spectral CT 7500 ("IMR1,Cardiac Routine", 0.67 mm, no profile for this vendor);
+  1 pcct with only Bv72u 0.2 mm (988); 12 have nothing usable (native only, or only 3 mm /
+  other scanners: Biograph PET-CT, Philips Incisive). 2026-12-09: the two pcct fallback
+  rules (86 patients) are in 01; the cache is invalidated by the rule change, so the next
+  01 run retries all 132 zips. Legacy I26f / 0.6 mm (5), Philips (8) and 988 are NOT
+  covered yet. 1659 (legacy picked a native series, a 0.6 mm contrast one exists) is not
+  fixed either (would change the primary legacy rule).
 
 ### CT disk relief (2026-10): overflow drive for raw CT (01d), optional 4D prune (01c)
 
@@ -250,7 +277,11 @@ seg_full and LA_seed (it used to re-extract ~700 seeds every night, ~5 min).
    - aorta (6), RV (5), PA (7) each +1.5 mm  -- padded to seal the wall the grow
      jumps. RV + PA were ADDED IN v6 to stop PA/RV leaks (the big bug from the
      ~40-case batch: leaks into PA/RV in many cases).
-5. Largest connected component.
+5. Connected component with the most TotalSeg-LA voxels (`la_component`; also used after
+   the opening). Was "largest CC" until 2026-12-08: in 843 and imagecas_621 the forbidden
+   cut split the grow into an LA piece and a BIGGER non-LA piece (spine/bone, 0 LA voxels),
+   largest-CC kept the wrong one and step 6 emptied the mask. Identical result whenever
+   the LA piece is the biggest (3 normal cases re-run: 0 voxels differ).
 6. GEODESIC distance cap: drop voxels beyond a cap on IN-MASK path distance from the LA
    seed centroid (FastMarching, speed=1 in mask / 0 outside; centroid snapped to
    nearest seed voxel). The cap is NOT fixed: it is SCALED to atrium size
@@ -512,17 +543,29 @@ prediction (anterior/posterior scar y/n); EAM<->outcome (Cox on recurrence).
   in place), meshes 678 (the 65 June ones re-made 12-01, geometry unchanged; old copies in
   derivatives/_scrap/meshes_june2026_backup). Expected: masks done the night of 12-01,
   meshes about a night later. 33 of the NIfTIs are public ImageCAS cases (imagecas_*), not
-  Bern patients. QC to eyeball: empty masks 365/1937/1659, tiny 1323 (2.1 mL) / 1726
-  (8.4 mL), 14 masks > 300 mL, imagecas_607/613 mesh much smaller than mask (607: -14%).
+  Bern patients. QC to eyeball: 14 masks > 300 mL, imagecas_607/613 mesh much smaller than
+  mask (607: -14%), 2378/2688 pcct cover only ~62 mm in z (LA roof/floor may be cut).
+  CHECKED 2026-12-08 (empty/tiny masks): 843 + imagecas_621 fixed by 02b la_component
+  (199 / 105 mL, re-meshed). Wrong series picked by 01: 1659 (legacy picker needs 0.75 mm,
+  missed a 0.6 mm I30f contrast series at a lower AcqNum; picked a native one), 1726 (pcct
+  tie-break "lowest SeriesNumber" took a 127-slice / 38 mm partial recon over the full
+  529-slice one). Not recoverable from the zip: 1937 (no contrast series at all), 365
+  (contrast only in thorax-FOV recons, 386/500 mm), 1323 (pcct, weak contrast, LA ~145 HU).
   01 no longer re-opens the no_match zips every night (see NO-MATCH CACHE).
-- OPEN DECISION, same-patient legacy "duplicates": 50 patients have 2-4 legacy NIfTIs (62
-  extra files). 01's dedup only removes legacy when a pcct exists. Probe 12-01: each zip has
-  its own StudyInstanceUID, no shared series; in-world image correlation is mostly low
-  (median 0.31, 2/75 pairs > 0.8), so most look like SEPARATE scan sessions (inference;
-  anonymized AcquisitionDateTime is a constant, no dates available), and chosen cardiac
-  phase differs in 46/50 (legacy picks range 2-100% RR; LA volume differs a lot). Nothing
-  removed yet. If one-per-patient is chosen, 01 also needs an exclusion list, else it
-  reconverts removed cases the next night.
+- DECIDED 2026-12-08, same-patient multiple CTs: KEEP ALL (user: probably CTs before a redo
+  ablation). 50 patients have 2-4 legacy NIfTIs (62 extra files). Probe 12-01: each zip has
+  its own StudyInstanceUID, no shared series; in-world image correlation mostly low (median
+  0.31), chosen phase differs in 46/50 -> separate scan sessions. SCAN ORDER IS NOT IN THE
+  DATA: the anonymizer sets all dates/times to 19991111 111111, regenerates UIDs (2.25.*),
+  drops PatientAge/BirthDate; the Synedra AIM export has "Erzeugt am" empty and
+  "Einfuegedatum" = anonymization time (06-04..07-04 2026, monotone in the do-number).
+  Weak hint only: in 244/287 pcct+legacy pairs the pcct zip has the LOWER do-number, so the
+  export ran mostly newest-first (if pcct is always the later scan), 43 exceptions. Real
+  order needs the study dates from whoever ran the export (do-number -> date, or days
+  relative to the ablation). pcct + legacy of one patient are different scanners, i.e. also
+  separate exams (see PER-PATIENT DEDUP IS OFF in the selection rules). Knowing which CT
+  belongs to which procedure matters for the EAM mapping (procedure date -> CT).
+  1726 re-queued 2026-12-09 (old outputs in derivatives/_scrap/redo_1726_20261209).
 - NEXT MAJOR STEP after this run lands: evaluate DIVAID (open source, KIT-IBT) for PV
   clipping + EHRA/EACVI 15-segment regional parcellation -- likely replaces the planned
   vmtk PV centerline cuts AND provides the canonical regional frame for EAM/outcome.

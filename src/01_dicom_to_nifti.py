@@ -1,7 +1,9 @@
 """DICOM -> NIfTI with smart series selection (Siemens cardiac CT).
 
 Two scanner profiles, tried in order:
-  pcct   : photon-counting. Bv40f, 0.4mm, FOV<250, AcqNum 501 (arterial diastolic).
+  pcct   : photon-counting. Bv40f, 0.4mm, FOV<250, AcqNum 501 (arterial). Fallbacks when
+           that finds nothing: 501 at FOV<=280, else lowest AcqNum>=501 (see pick_pcct).
+           The RR phase (TPxx token) is NOT part of the rule, only logged (tp_pct).
   legacy : older dual-source (SOMATOM). I30f, 0.75mm, FOV<250, ORIGINAL, no 4D gate.
            Arterial LA phase = lowest AcquisitionNumber; if a phase sweep shares
            that acq, take highest TP%R-R (empirically the largest/cleanest LA).
@@ -16,12 +18,13 @@ derivatives/logs/no_match_cache.csv and not re-extracted on later runs. A change
 zip (size / mtime) or a changed selection rule is retried automatically; delete
 the file to retry everything.
 
-Per-patient dedup: some patients ship two studies (two zips, different do-numbers)
--- a high-res 0.4mm pcct recon AND a low-res 0.75mm legacy recon of the same CT.
-We want ONE series per patient, so when both exist we keep the pcct (high-res) and
-drop the legacy. Patient ID = the token before the first '_0___' study separator.
-Dedup happens at the NIfTI stage (here), so 02/02b/03 -- which iterate over whatever
-NIfTI exists -- naturally see one-per-patient with no per-stage dedup needed.
+Per-patient dedup (OFF since 2026-12-09, DEDUP_DELETE = False): some patients ship two
+studies (two zips, different do-numbers), one pcct and one legacy. They are different
+scanners, so different exams (probably index vs redo procedure), not two recons of one
+CT. The old rule kept the pcct and deleted the legacy NIfTI; now nothing is deleted
+(logged as dup_kept), and legacy zips of patients that have a pcct are converted too
+(SKIP_IF_PCCT_SIBLING = False; before they were skipped as "superseded by pcct sibling").
+Patient ID = the token before the first '_0___' study separator.
 """
 import os
 import re
@@ -54,6 +57,9 @@ LOG_PATH  = Path("derivatives/selection_log.csv")
 NOMATCH_PATH = Path("derivatives/logs/no_match_cache.csv")
 
 FOV_MAX = 250    # mm; cardiac recons are well under, thorax ~330-386
+DEDUP_DELETE = False     # True = old behaviour: delete the legacy NIfTI when a pcct exists
+SKIP_IF_PCCT_SIBLING = False   # True = old behaviour: do not convert a legacy zip if the patient has a pcct
+FOV_MAX_FALLBACK = 280   # mm; pcct only, used when nothing <= FOV_MAX matches (see pick_pcct)
 
 # === Tag helpers (robust to MultiValue / anonymization quirks) ===
 def kernel_str(ds):
@@ -128,8 +134,17 @@ def group_series(case_dir: Path, read_errors=None):
 
 # === Selection profiles ===
 def pick_pcct(series):
-    """Photon-counting: Bv40f, 0.4mm, FOV<250, AcqNum 501. Lowest SeriesNumber
-    among matches. Returns dict or None."""
+    """Photon-counting: Bv40f, 0.4mm, ORIGINAL cardiac FOV, arterial acquisition.
+    Tried in this order (2026-12-09; stages 2-4 only run when the one before found
+    nothing, so every case that matched before picks the same series as before):
+      1. AcqNum 501, FOV <= FOV_MAX (250)
+      2. AcqNum 501, FOV <= FOV_MAX_FALLBACK (280)   (6 patients: 501 at FOV 250-277)
+      3. lowest AcqNum >= 501, FOV <= 250            (80 patients: numbering shifted,
+                                                      contrast scan is 601/701/801/901)
+      4. lowest AcqNum >= 501, FOV <= 280
+    AcqNum < 501 is never taken (301 = native). Within the chosen acquisition, partial
+    recons (< 60% of the largest file count, e.g. 127 vs 529 slices in 1726) are dropped,
+    then the lowest SeriesNumber wins. Returns dict or None."""
     cands = []
     for uid, items in series.items():
         ds = items[0][1]
@@ -138,20 +153,31 @@ def pick_pcct(series):
         fov = fnum(getattr(ds, "ReconstructionDiameter", None))
         acq = getattr(ds, "AcquisitionNumber", None)
         if thk is None or abs(thk - 0.4) > 0.05: continue
-        if fov is None or fov > FOV_MAX: continue
-        try:
-            if int(acq) != 501: continue
-        except Exception:
-            continue
+        if fov is None or fov > FOV_MAX_FALLBACK: continue
+        try: acq_i = int(acq)
+        except Exception: continue
+        if acq_i < 501: continue
         ser = getattr(ds, "SeriesNumber", None)
         try: ser_i = int(ser)
         except Exception: ser_i = 1_000_000
         cands.append({"uid": uid, "items": items, "ser": ser, "ser_i": ser_i,
-                      "acq": acq, "tp": parse_tp(scan_opts_str(ds)), "fov": fov})
-    if not cands:
-        return None
-    cands.sort(key=lambda c: c["ser_i"])
-    return cands[0]
+                      "acq": acq, "acq_i": acq_i,
+                      "tp": parse_tp(scan_opts_str(ds)), "fov": fov})
+    for exact_501, fov_limit in ((True, FOV_MAX), (True, FOV_MAX_FALLBACK),
+                                 (False, FOV_MAX), (False, FOV_MAX_FALLBACK)):
+        pool = [c for c in cands if c["fov"] <= fov_limit]
+        if exact_501:
+            pool = [c for c in pool if c["acq_i"] == 501]
+        elif pool:
+            lo = min(c["acq_i"] for c in pool)
+            pool = [c for c in pool if c["acq_i"] == lo]
+        if not pool:
+            continue
+        biggest = max(len(c["items"]) for c in pool)
+        pool = [c for c in pool if len(c["items"]) >= 0.6 * biggest]
+        pool.sort(key=lambda c: c["ser_i"])
+        return pool[0]
+    return None
 
 def pick_legacy(series):
     """Older dual-source: I30f, 0.75mm, FOV<250, ORIGINAL, n>=100, no 4D gate.
@@ -325,6 +351,13 @@ if __name__ == "__main__":
         log.writerow(["case", "profile", "series", "acq", "tp_pct", "fov_mm",
                       "n_files", "status", "out_file"])
 
+    # earlier log rows (read before this run appends), only used to log dup_kept once
+    try:
+        with open(LOG_PATH, newline="", encoding="utf-8-sig") as pf:
+            prior_log = [r for r in csv.reader(pf, delimiter=";") if len(r) >= 8]
+    except Exception:
+        prior_log = []
+
     rules = rules_key()
     no_match = load_nomatch()
     n_cached = 0
@@ -344,17 +377,16 @@ if __name__ == "__main__":
             continue
         print(f"\n[{case_name}]")
 
-        # Dedup skip: if a pcct survivor already exists for this patient from a
-        # DIFFERENT study, this entry is a superseded duplicate -- skip without
-        # extracting. (On a fresh run the loser may still be produced transiently
-        # and removed by the post-loop dedup; this just avoids redundant work on
-        # reruns.)
+        # Old dedup skip (OFF since 2026-12-09, SKIP_IF_PCCT_SIBLING = False): an entry whose
+        # patient already has a pcct NIfTI from a DIFFERENT study was skipped without
+        # extracting. pcct + legacy are separate exams, so both are converted now.
         pid = patient_id(case_name)
-        pcct_sib = [p for p in OUT_ROOT.glob(f"{pid}_*__pcct.nii.gz")
-                    if not p.name.startswith(f"{case_name}__")]
-        if pcct_sib:
-            print(f"  [skip] superseded by pcct sibling: {pcct_sib[0].name}")
-            continue
+        if SKIP_IF_PCCT_SIBLING:
+            pcct_sib = [p for p in OUT_ROOT.glob(f"{pid}_*__pcct.nii.gz")
+                        if not p.name.startswith(f"{case_name}__")]
+            if pcct_sib:
+                print(f"  [skip] superseded by pcct sibling: {pcct_sib[0].name}")
+                continue
 
         # Per-case errors (corrupt zip, unreadable DICOM, etc.) are logged and
         # skipped rather than killing a multi-hour batch run.
@@ -418,6 +450,17 @@ if __name__ == "__main__":
         keep_prio = PROFILE_PRIORITY[best]
         for prof, p in lst:
             if PROFILE_PRIORITY.get(prof, 99) > keep_prio:
+                if not DEDUP_DELETE:
+                    # pcct + legacy of one patient are different scanners = different
+                    # exams (probably index vs redo procedure), so nothing is removed.
+                    # Only logged, once per case (status dup_kept).
+                    if not any(r[0] == p.name[:-len('.nii.gz')] and r[7] == "dup_kept"
+                               for r in prior_log):
+                        print(f"  [dedup] patient {pid}: keeping {p.name} "
+                              f"(also has '{best}'; DEDUP_DELETE is off)")
+                        log.writerow([p.name[:-len('.nii.gz')], prof, "", "", "", "", "",
+                                      "dup_kept", f"also_{best}"])
+                    continue
                 print(f"  [dedup] patient {pid}: removing {p.name} "
                       f"(superseded by '{best}')")
                 log.writerow([p.name[:-len('.nii.gz')], prof, "", "", "", "", "",
