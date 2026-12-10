@@ -566,6 +566,30 @@ prediction (anterior/posterior scar y/n); EAM<->outcome (Cox on recurrence).
   separate exams (see PER-PATIENT DEDUP IS OFF in the selection rules). Knowing which CT
   belongs to which procedure matters for the EAM mapping (procedure date -> CT).
   1726 re-queued 2026-12-09 (old outputs in derivatives/_scrap/redo_1726_20261209).
+- CT <-> PROCEDURE LINK (`src/06_ct_procedure_link.py`, manual, seconds): CTs have no scan
+  date, so each CT is linked to one of the patient's ablation procedures. Study-ID -> PID via
+  RITM0432969_main.xlsx. DECIDED 2026-12-10 (user): THE SWISS-AF-PVI LIST
+  (`data/logs/Pat Log_Swiss-AF-PVI.xlsx`: case number, registry Study ID, Pat. ID,
+  intervention date) TAKES PRECEDENCE over the earlier heuristic. Its "case number" is NOT
+  the CT study number (0 of 3104 shared numbers have the same PID): join via PID only.
+  Rules: (1) one list date + one CT -> that CT (source=list), even if the scanner era
+  disagrees (flagged era_ok=0); a patients_merged date within 60 days of the list date is the
+  same procedure and the list date wins. (2) several CTs -> the single one whose scanner fits
+  the list date. (3) otherwise SCANNER ERA (source=heuristic): pcct for procedures >=
+  2022-06-01, legacy < 2023-02-01. Outputs: `derivatives/ct_procedure_link.csv` (no dates /
+  PID), `data/logs/ct_procedure_dates.csv` (PHI: the date behind each linked CT) and
+  `data/logs/swiss_af_pvi_log_clean.csv` (PHI: cleaned list + CT study number per patient;
+  original xlsx untouched). Run 2026-12-10: 3051 CTs / 2759 patients: 2561 linked
+  (2515 list, 46 heuristic; 70 list links with era_ok=0), 352 ct_gt_proc, 62 ambiguous, 28
+  conflict, 5 no_procedure, 44 no_pid. Biggest remainder: patients with several CTs that all
+  fit the one list date (mostly same scanner, image data differs) -> cannot tell which.
+  SNAPSHOT: the 12-09 night stopped at 07:00 with 01 unfinished, re-run 06 later. Many of
+  the sibling zips converted that night came out as pcct, so "287 legacy zips" above was a
+  wrong assumption. OPEN: 9 pcct CTs have a list date before pcct existed but another
+  procedure that fits (list kept, era_ok=0).
+  NAMES/DOB in patients_merged.csv are not needed by any code: 06 never reads them, 04c only
+  copies them into eam_crosswalk.csv (matches on date + PID, runs without them). The 1321
+  rows without PID are Swiss-AF-PVI only, one date each; name/DOB is their only identity.
 - NEXT MAJOR STEP after this run lands: evaluate DIVAID (open source, KIT-IBT) for PV
   clipping + EHRA/EACVI 15-segment regional parcellation -- likely replaces the planned
   vmtk PV centerline cuts AND provides the canonical regional frame for EAM/outcome.
